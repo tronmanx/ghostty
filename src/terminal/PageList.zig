@@ -1223,7 +1223,7 @@ pub fn clone(
             const last = result.pages.last.?;
             const page = last.page();
             const row = &page.rows.ptr(page.memory)[last.rows() - 1];
-            page.clearCells(row, 0, result.cols);
+            page.clearCells(row, 0, page.size.cols, .{});
         }
 
         // Update our total rows to be our row size.
@@ -1263,6 +1263,33 @@ pub const Resize = struct {
     /// rows back and would otherwise get out of sync with us.
     pull_scrollback: bool = true,
 
+    /// Rows to reflow as blank rows, because the caller is about to clear
+    /// them. The main use is a shell prompt that the shell redraws after
+    /// the terminal is resized.
+    ///
+    /// A column reflow normally rewraps text, so a two-row prompt might
+    /// take three rows at a narrower width. That breaks a shell redraw:
+    /// the shell moves the cursor up by the number of rows the prompt took
+    /// at the old width, so it would redraw over the wrong rows. With this
+    /// set, each of these rows becomes exactly one blank row that ends its
+    /// line, and the prompt keeps the row count it had before the resize.
+    /// Each row keeps its semantic prompt mark and its tracked pins.
+    ///
+    /// A resize that doesn't reflow leaves these rows unchanged, so the
+    /// caller must still clear them afterward. `start` is a tracked pin,
+    /// so it follows the row to wherever the resize moves it:
+    ///
+    /// ```zig
+    /// const start = try pages.trackPin(prompt_start);
+    /// defer pages.untrackPin(start);
+    /// try pages.resize(.{
+    ///     .cols = 40,
+    ///     .blank = .{ .start = start, .extent = .to_bottom },
+    /// });
+    /// // Clear the cells from start.* to the bottom of the screen.
+    /// ```
+    blank: ?Blank = null,
+
     pub const Cursor = struct {
         x: size.CellCountInt,
         y: size.CellCountInt,
@@ -1270,6 +1297,23 @@ pub const Resize = struct {
         /// When set, this pin preserves right-side blank cells up to the cursor
         /// during reflow.
         pin: ?*Pin = null,
+    };
+
+    /// The rows to reflow as blank. See `blank`.
+    pub const Blank = struct {
+        /// The first row. This must be a tracked pin (see `trackPin`).
+        start: *const Pin,
+
+        /// Which rows, starting at `start`.
+        extent: Extent,
+
+        pub const Extent = enum {
+            /// Only the row of `start`.
+            row,
+
+            /// The row of `start` and every row below it.
+            to_bottom,
+        };
     };
 };
 
@@ -1507,8 +1551,27 @@ fn resizeCols(
     // Reflow all our rows.
     {
         var reflow_cursor: ReflowCursor = .init(first_rewritten_node);
+
+        // Check each row against `blank.start` before reflowing it,
+        // because reflowing that row moves the pin into the new pages.
+        var blank_start: ?*const Pin = if (opts.blank) |b| b.start else null;
+        var blanking = false;
+
         while (it.next()) |row| {
-            try reflow_cursor.reflowRow(
+            if (blank_start) |p| {
+                if (p.node == row.node and p.y == row.y) {
+                    blanking = true;
+                    blank_start = null;
+                }
+            }
+
+            if (blanking) {
+                try reflow_cursor.reflowBlankRow(self, row);
+                switch (opts.blank.?.extent) {
+                    .row => blanking = false,
+                    .to_bottom => {},
+                }
+            } else try reflow_cursor.reflowRow(
                 self,
                 row,
                 if (preserved_cursor) |c| c.tracked_pin else null,
@@ -1778,7 +1841,25 @@ const ReflowCursor = struct {
             self.new_rows -= 1;
         }
 
-        self.copyRowMetadata(src_row);
+        // A destination row takes the prompt mark of the source row that
+        // starts it. For example, widening from 4 to 8 columns joins a
+        // prompt row with its wrapped continuation, and the joined row is
+        // still the prompt start:
+        //
+        //   "$ ec" (.prompt)
+        //   "ho"   (.prompt_continuation)  ->  "$ echo" (.prompt)
+        //
+        // So a wrap continuation that joins the current destination row
+        // only sets the mark if that row has none. That keeps a prompt
+        // that starts partway through a row findable. With a pending wrap,
+        // the continuation starts the next row instead, and the loop below
+        // marks that row.
+        if (!src_row.wrap_continuation or
+            (!self.pending_wrap and
+                (self.x == 0 or self.page_row.semantic_prompt == .none)))
+        {
+            self.copyRowMetadata(src_row);
+        }
 
         var x: usize = 0;
         while (x < cols_len) {
@@ -1787,6 +1868,17 @@ const ReflowCursor = struct {
                 try self.cursorScrollOrNewPage(list, cap);
                 self.copyRowMetadata(src_row);
                 self.page_row.wrap_continuation = true;
+
+                // This row continues the source row, so it can't be a
+                // prompt start. Narrowing from 8 to 4 columns splits a
+                // prompt row into the same marks that printing it at 4
+                // columns would give:
+                //
+                //   "$ echo" (.prompt)  ->  "$ ec" (.prompt)
+                //                           "ho"   (.prompt_continuation)
+                if (self.page_row.semantic_prompt == .prompt) {
+                    self.page_row.semantic_prompt = .prompt_continuation;
+                }
             }
 
             // Fast path: bulk-copy a run of simple cells directly
@@ -1871,6 +1963,24 @@ const ReflowCursor = struct {
                     // Move our last row to a new page.
                     try self.moveLastRowToNewPage(list, cap);
 
+                    // The failed write may have left managed memory
+                    // in the destination cell, for example a grapheme
+                    // set before its hyperlink ran out of space, and
+                    // the row we just moved carried it along. Release
+                    // it so the retry starts from a clean cell rather
+                    // than setting the same grapheme twice. Styles are
+                    // copied last, after their own capacity check, so
+                    // a failed write never leaves one behind.
+                    const cell = self.page_cell;
+                    if (cell.hasGrapheme()) {
+                        self.page.clearGrapheme(cell);
+                        self.page.updateRowGraphemeFlag(self.page_row);
+                    }
+                    if (cell.hyperlink) {
+                        self.page.clearHyperlink(cell);
+                        self.page.updateRowHyperlinkFlag(self.page_row);
+                    }
+
                     // Do NOT increment x so that we retry writing
                     // the same existing cell.
                 },
@@ -1881,6 +1991,64 @@ const ReflowCursor = struct {
         if (!src_row.wrap) {
             self.new_rows += 1;
         }
+    }
+
+    /// Reflow the provided row in to this cursor as one blank row that
+    /// ends its line (see Resize.blank). The row keeps only its prompt
+    /// mark and its tracked pins. Its text is dropped, so it never wraps
+    /// onto a second row or joins the rows around it.
+    fn reflowBlankRow(
+        self: *ReflowCursor,
+        list: *PageList,
+        row: Pin,
+    ) Allocator.Error!void {
+        const src_page: *Page = row.node.page();
+        const src_row = row.rowAndCell().row;
+
+        // If this row continued a line that isn't blanked, then that line
+        // now ends at the row before this one.
+        if (self.new_rows == 0 and (self.x > 0 or self.pending_wrap)) {
+            self.new_rows = 1;
+        }
+
+        // A blank row with no prompt mark and no pins is deferred like
+        // any other blank row, so blank rows at the end are never
+        // written. A prompt row is kept even though it's blank, the
+        // same as in reflowRow.
+        keep: {
+            if (src_row.semantic_prompt != .none) break :keep;
+            for (list.tracked_pins.keys()) |p| {
+                if (p.node == row.node and p.y == row.y) break :keep;
+            }
+
+            self.new_rows += 1;
+            return;
+        }
+
+        // Write any rows we deferred. See reflowRow for the capacity.
+        const cap: Capacity = if (self.cap_memo) |memo| cap: {
+            if (memo.src_page == src_page) break :cap memo.cap;
+            break :cap self.computeAndMemoizeCap(src_page);
+        } else self.computeAndMemoizeCap(src_page);
+        while (self.new_rows > 0) {
+            try self.cursorScrollOrNewPage(list, cap);
+            self.new_rows -= 1;
+        }
+
+        self.copyRowMetadata(src_row);
+
+        // Pins keep their column, clamped to the new width. This includes
+        // the cursor. Unlike reflowRow, we don't keep the blank cells
+        // before the cursor, because they could wrap this row onto a
+        // second row.
+        for (list.tracked_pins.keys()) |p| {
+            if (p.node != row.node or p.y != row.y) continue;
+            p.node = self.node;
+            p.y = self.y;
+            p.x = @min(p.x, self.page.size.cols - 1);
+        }
+
+        self.new_rows += 1;
     }
 
     /// Compute and memoize the new-page capacity for the given source
@@ -2580,7 +2748,29 @@ const ReflowCursor = struct {
         const old_total_rows = self.total_rows;
         defer self.total_rows = old_total_rows;
 
-        try self.cursorNewPage(list, cap);
+        // `cap` comes from the current source page, but the row we're
+        // moving was written into the old page, which may have grown
+        // past it: a wrapped line joined from several source pages can
+        // need more than any one of them. Give the new page at least
+        // the old page's managed memory so the row fits.
+        const new_cap: Capacity = new_cap: {
+            var c = cap;
+            inline for (.{
+                "styles",
+                "hyperlink_bytes",
+                "hyperlink_cells",
+                "grapheme_bytes",
+                "string_bytes",
+            }) |field| {
+                @field(c, field) = @max(
+                    @field(c, field),
+                    @field(old_page.capacity, field),
+                );
+            }
+            break :new_cap c;
+        };
+
+        try self.cursorNewPage(list, new_cap);
         assert(self.node != old_node);
         assert(self.y == 0);
 
@@ -2857,7 +3047,7 @@ fn resizeWithoutReflow(self: *PageList, opts: Resize) Allocator.Error!void {
                         // If the cut splits a wide char, clear its head too.
                         const cells = row.cells.ptr(page.memory);
                         const start = if (cells[cols - 1].wide == .wide) cols - 1 else cols;
-                        page.clearCells(row, start, self.cols);
+                        page.clearCells(row, start, self.cols, .{});
                     }
 
                     page.size.cols = cols;
@@ -2923,6 +3113,17 @@ fn resizeWithoutReflow(self: *PageList, opts: Resize) Allocator.Error!void {
             // Making rows larger we adjust our row count, and then grow
             // to the row count.
             .gt => gt: {
+                // We set self.rows to the new size before growing (so that
+                // grow() doesn't prune pages the active area needs), which
+                // means that until the last grow() the list holds fewer
+                // rows than the active area claims. A viewport pin in
+                // history can then appear to have too few rows below it,
+                // so the integrity check each grow() runs would fail on a
+                // state that is only temporary. The final state is checked
+                // by our caller once the resize is complete.
+                self.pauseIntegrityChecks(true);
+                defer self.pauseIntegrityChecks(false);
+
                 // If our rows increased and our cursor is NOT at the bottom,
                 // we want to try to preserve the y value of the old cursor.
                 // In other words, we don't want to "pull down" scrollback.
@@ -15869,6 +16070,35 @@ test "PageList clone less than active" {
     try testing.expectEqual(@as(usize, s.rows), s2.totalRows());
 }
 
+test "PageList clone less than active on a narrower page" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // The list has 4 columns, but its page has only 2. When the
+    // clone adds blank rows, it must clear only 2 columns per row.
+    var s: PageList = s: {
+        var builder = try Builder.init(alloc, .{
+            .cols = 4,
+            .rows = 3,
+        });
+        defer builder.deinit();
+
+        const page = try builder.allocatePage(.{
+            .cols = 2,
+            .rows = 3,
+        });
+        page.size.rows = 3;
+        break :s try builder.finish();
+    };
+    defer s.deinit();
+
+    var s2 = try s.clone(alloc, .{
+        .top = .{ .active = .{ .y = 2 } },
+    });
+    defer s2.deinit();
+    try testing.expectEqual(@as(usize, s.rows), s2.totalRows());
+}
+
 test "PageList clone remap tracked pin" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -18562,9 +18792,118 @@ test "PageList resize reflow less cols no reflow preserves semantic prompt" {
             try testing.expect(rac.row.semantic_prompt == .prompt);
         }
         {
+            // The rest of the split row continues the prompt. It isn't a
+            // second prompt start.
             const p = s.pin(.{ .active = .{ .y = 2 } }).?;
             const rac = p.rowAndCell();
-            try testing.expect(rac.row.semantic_prompt == .prompt);
+            try testing.expect(rac.row.semantic_prompt == .prompt_continuation);
+        }
+    }
+}
+
+test "PageList resize reflow semantic prompt marks" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Each case writes `rows` at `cols`, reflows to `new_cols`, and checks
+    // the marks of the rows from the top. A reflowed prompt must have the
+    // marks it would have had if it were printed at the new width. Only
+    // its first row is `.prompt`, and every other row of it is
+    // `.prompt_continuation`.
+    const Source = struct {
+        text: []const u8,
+        mark: Row.SemanticPrompt,
+        wrap: bool = false,
+    };
+    const cases = [_]struct {
+        cols: size.CellCountInt,
+        new_cols: size.CellCountInt,
+        rows: []const Source,
+        marks: []const Row.SemanticPrompt,
+    }{
+        // Splitting a prompt row.
+        .{
+            .cols = 4,
+            .new_cols = 2,
+            .rows = &.{.{ .text = "abcd", .mark = .prompt }},
+            .marks = &.{ .prompt, .prompt_continuation },
+        },
+        // Splitting a wrapped prompt, where the continuation starts a row.
+        .{
+            .cols = 4,
+            .new_cols = 2,
+            .rows = &.{
+                .{ .text = "abcd", .mark = .prompt, .wrap = true },
+                .{ .text = "ef", .mark = .prompt_continuation },
+            },
+            .marks = &.{ .prompt, .prompt_continuation, .prompt_continuation },
+        },
+        // Joining a prompt with its continuation into one row.
+        .{
+            .cols = 2,
+            .new_cols = 4,
+            .rows = &.{
+                .{ .text = "ab", .mark = .prompt, .wrap = true },
+                .{ .text = "cd", .mark = .prompt_continuation },
+            },
+            .marks = &.{ .prompt, .none },
+        },
+        // Joining part of a continuation.
+        .{
+            .cols = 3,
+            .new_cols = 4,
+            .rows = &.{
+                .{ .text = "abc", .mark = .prompt, .wrap = true },
+                .{ .text = "def", .mark = .prompt_continuation },
+            },
+            .marks = &.{ .prompt, .prompt_continuation },
+        },
+        // Joining two prompts in a row, each into its own row.
+        .{
+            .cols = 2,
+            .new_cols = 4,
+            .rows = &.{
+                .{ .text = "ab", .mark = .prompt, .wrap = true },
+                .{ .text = "cd", .mark = .prompt_continuation },
+                .{ .text = "ef", .mark = .prompt, .wrap = true },
+                .{ .text = "gh", .mark = .prompt_continuation },
+            },
+            .marks = &.{ .prompt, .prompt, .none },
+        },
+        // Splitting output doesn't add marks.
+        .{
+            .cols = 4,
+            .new_cols = 2,
+            .rows = &.{
+                .{ .text = "abcd", .mark = .none },
+                .{ .text = "ef", .mark = .prompt },
+            },
+            .marks = &.{ .none, .none, .prompt },
+        },
+    };
+
+    for (cases) |case| {
+        var s = try init(alloc, .{ .cols = case.cols, .rows = 4, .max_size = 0 });
+        defer s.deinit();
+        const page = s.pages.first.?.page();
+        for (case.rows, 0..) |src, y| {
+            const row = page.getRow(y);
+            row.semantic_prompt = src.mark;
+            row.wrap = src.wrap;
+            row.wrap_continuation = y > 0 and case.rows[y - 1].wrap;
+            for (src.text, 0..) |c, x| {
+                page.getRowAndCell(x, y).cell.* = .{
+                    .content_tag = .codepoint,
+                    .content = .{ .codepoint = .{ .data = c } },
+                };
+            }
+        }
+
+        try s.resize(.{ .cols = case.new_cols, .reflow = true });
+
+        for (case.marks, 0..) |mark, y| {
+            const p = s.pin(.{ .screen = .{ .y = @intCast(y) } }).?;
+            try testing.expectEqual(mark, p.rowAndCell().row.semantic_prompt);
         }
     }
 }
@@ -20391,6 +20730,221 @@ test "PageList resize reflow grapheme map capacity exceeded" {
 
     // Verify the resize succeeded
     try testing.expectEqual(@as(usize, 2), s.cols);
+}
+
+test "PageList resize reflow moves a joined row that outgrew its source page" {
+    // Widening joins the last row of one page with the first row of
+    // the next, so the destination row can need more grapheme memory
+    // than either source page has. If a later cell in that row is out
+    // of space, reflow moves the row to a new page, which must be big
+    // enough to hold it.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 200, .rows = 10, .max_size = 0 });
+    defer s.deinit();
+
+    // Fill the first page's rows and start a second page.
+    {
+        const page = s.pages.first.?.page();
+        page.pauseIntegrityChecks(true);
+        for (page.size.rows..page.capacity.rows) |_| _ = try s.grow();
+        page.pauseIntegrityChecks(false);
+        try s.growRows(1);
+        try testing.expectEqual(@as(usize, 2), s.totalPages());
+    }
+
+    // Give cells just above the first page's last row their own
+    // hyperlinks until the hyperlink set can't grow any further. They
+    // reflow into the same destination page as the joined row, so that
+    // page has no room for another link.
+    var node = s.pages.first.?;
+    var n: u32 = 0;
+    fill: while (true) {
+        const page = node.page();
+        const y = page.size.rows - 2 - n / page.size.cols;
+        const id = page.insertHyperlink(.{
+            .id = .{ .implicit = n },
+            .uri = "u",
+        }) catch |err| switch (err) {
+            error.StringsOutOfMemory => {
+                node = try s.increaseCapacity(node, .string_bytes);
+                continue;
+            },
+            error.SetOutOfMemory => {
+                node = s.increaseCapacity(node, .hyperlink_bytes) catch |err2| switch (err2) {
+                    error.OutOfSpace => break :fill,
+                    else => return err2,
+                };
+                continue;
+            },
+            error.SetNeedsRehash => return err,
+        };
+        const rac = page.getRowAndCell(n % page.size.cols, y);
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 'A' } },
+        };
+        page.setHyperlink(rac.row, rac.cell, id) catch {
+            page.hyperlink_set.release(page.memory, id);
+            rac.cell.* = .{};
+            node = try s.increaseCapacity(node, .hyperlink_cells);
+            continue;
+        };
+        n += 1;
+    }
+
+    // Fill a row with graphemes until it uses two thirds of the page's
+    // grapheme memory, so two such rows don't fit in one page. Returns
+    // the first column left free.
+    const cps: [16]u21 = @splat(0x0301);
+    const fillGraphemes = struct {
+        fn fill(page: *Page, y: usize, cp: []const u21) !usize {
+            var x: usize = 0;
+            while (page.usage().grapheme_bytes.used * 3 <
+                page.usage().grapheme_bytes.capacity * 2)
+            {
+                const rac = page.getRowAndCell(x, y);
+                rac.cell.* = .{
+                    .content_tag = .codepoint,
+                    .content = .{ .codepoint = .{ .data = 'a' } },
+                };
+                try page.setGraphemes(rac.row, rac.cell, cp);
+                x += 1;
+            }
+            return x;
+        }
+    }.fill;
+
+    // The first page's last row wraps onto the second page's first row.
+    {
+        const page = s.pages.first.?.page();
+        const y = page.size.rows - 1;
+        _ = try fillGraphemes(page, y, &cps);
+        page.getRow(y).wrap = true;
+    }
+
+    // The continuation ends with a cell whose new link is out of space.
+    const tracked = tracked: {
+        const page = s.pages.last.?.page();
+        page.getRow(0).wrap_continuation = true;
+        const x = try fillGraphemes(page, 0, &cps);
+        const rac = page.getRowAndCell(x, 0);
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 'b' } },
+        };
+        const id = try page.insertHyperlink(.{
+            .id = .{ .implicit = n },
+            .uri = "u",
+        });
+        try page.setHyperlink(rac.row, rac.cell, id);
+        break :tracked try s.trackPin(.{
+            .node = s.pages.last.?,
+            .x = @intCast(x),
+            .y = 0,
+        });
+    };
+    defer s.untrackPin(tracked);
+
+    // Widen so the two rows join.
+    try s.resize(.{ .cols = 400, .reflow = true });
+
+    // The cell after the joined graphemes keeps its link.
+    const rac = tracked.rowAndCell();
+    try testing.expectEqual(@as(u21, 'b'), rac.cell.codepoint());
+    try testing.expect(rac.cell.hyperlink);
+}
+
+test "PageList resize reflow grapheme cell whose hyperlink is out of space" {
+    // A grapheme cell is copied in stages: its grapheme first, then its
+    // hyperlink. If the hyperlink can't fit, reflow moves the row to a
+    // new page and writes the cell again, so the grapheme that already
+    // came along with the row must not be set a second time.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 2, .rows = 10, .max_size = 0 });
+    defer s.deinit();
+
+    // Fill the first page's rows and start a second page.
+    {
+        const page = s.pages.first.?.page();
+        page.pauseIntegrityChecks(true);
+        for (page.size.rows..page.capacity.rows) |_| _ = try s.grow();
+        page.pauseIntegrityChecks(false);
+        try s.growRows(1);
+        try testing.expectEqual(@as(usize, 2), s.totalPages());
+    }
+
+    // Give every cell at the end of the first page its own hyperlink
+    // until the hyperlink set can't grow any further. A destination
+    // page inherits this capacity, so it can hold these links and
+    // nothing more.
+    var node = s.pages.first.?;
+    var n: u32 = 0;
+    fill: while (true) {
+        const page = node.page();
+        const y = page.size.rows - 1 - n / 2;
+        try testing.expect(y > 0);
+        const id = page.insertHyperlink(.{
+            .id = .{ .implicit = n },
+            .uri = "u",
+        }) catch |err| switch (err) {
+            error.StringsOutOfMemory => {
+                node = try s.increaseCapacity(node, .string_bytes);
+                continue;
+            },
+            error.SetOutOfMemory => {
+                node = s.increaseCapacity(node, .hyperlink_bytes) catch |err2| switch (err2) {
+                    error.OutOfSpace => break :fill,
+                    else => return err2,
+                };
+                continue;
+            },
+            error.SetNeedsRehash => return err,
+        };
+        const rac = page.getRowAndCell(n % 2, y);
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 'A' } },
+        };
+        page.setHyperlink(rac.row, rac.cell, id) catch {
+            page.hyperlink_set.release(page.memory, id);
+            rac.cell.* = .{};
+            node = try s.increaseCapacity(node, .hyperlink_cells);
+            continue;
+        };
+        n += 1;
+    }
+
+    // The first cell of the second page is a grapheme with a link of
+    // its own, which the destination page has no room left for.
+    const tracked = tracked: {
+        const page = s.pages.last.?.page();
+        const rac = page.getRowAndCell(0, 0);
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 'a' } },
+        };
+        try page.appendGrapheme(rac.row, rac.cell, 0x0301);
+        const id = try page.insertHyperlink(.{
+            .id = .{ .implicit = n },
+            .uri = "u",
+        });
+        try page.setHyperlink(rac.row, rac.cell, id);
+        break :tracked try s.trackPin(.{ .node = s.pages.last.?, .x = 0, .y = 0 });
+    };
+    defer s.untrackPin(tracked);
+
+    // At one column, both pages reflow into the same destination page.
+    try s.resize(.{ .cols = 1, .reflow = true });
+
+    // The cell keeps its grapheme.
+    const rac = tracked.rowAndCell();
+    const page = tracked.node.page();
+    try testing.expectEqual(@as(u21, 'a'), rac.cell.codepoint());
+    try testing.expectEqualSlices(u21, &.{0x0301}, page.lookupGrapheme(rac.cell).?);
 }
 
 test "PageList resize grow cols with unwrap fixes viewport pin" {
